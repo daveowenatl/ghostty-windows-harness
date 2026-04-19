@@ -19,6 +19,7 @@
 mod conpty;
 mod ffi;
 mod ghostty;
+mod keymap;
 mod window;
 
 use libloading::{Library, Symbol};
