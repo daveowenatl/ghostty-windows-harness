@@ -8,22 +8,55 @@
 //! means `wglCreateContextAttribsARB(4, 3, CORE)` returns null and
 //! `ghostty_surface_new` fails with `error.CreateContextAttribsFailed`;
 //! that's the expected/confirmed ceiling.
+//!
+//! Task C extension (steps 12..=16): spin up a Windows ConPTY, spawn pwsh.exe
+//! attached to it, hook WM_CHAR so the window funnels typed characters to the
+//! ConPTY's stdin, and route ConPTY stdout through a single stub function
+//! (`route_to_terminal_output`). The stub is the swap point: on hardware
+//! where `ghostty_surface_new` succeeds, the stub's body becomes the call that
+//! feeds bytes into the terminal surface.
 
 mod ghostty;
 
 use libloading::{Library, Symbol};
 use std::os::raw::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+    WPARAM,
+};
+use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::System::Console::{
+    ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    RegisterClassExW, ShowWindow, TranslateMessage, UnregisterClassW, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, MSG, PM_REMOVE, SW_SHOWNA, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage, UnregisterClassW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, MSG, PM_REMOVE, SW_SHOWNA, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const DLL_PATH: &str =
     r"C:\Users\DAVEOWEN\ghostty-local\zig-out\lib\ghostty-internal.dll";
+
+// Full path to the pwsh.exe we spawn. On this VM pwsh is shipped via the
+// Microsoft Store; the Start-menu shim `C:\...\WindowsApps\pwsh.exe` is a
+// reparse point the Store's loader resolves — CreateProcessW does NOT resolve
+// it, so we point directly at the real exe inside the package instead. If
+// this is missing (different pwsh version), fall back to cmd.exe via COMSPEC.
+const PWSH_PATH: &str =
+    r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.0.0_arm64__8wekyb3d8bbwe\pwsh.exe";
+const FALLBACK_SHELL: &str = r"C:\Windows\System32\cmd.exe";
 
 // ---------------------------------------------------------------------------
 // Stub runtime callbacks. ghostty_app_new stashes these pointers inside the
@@ -89,7 +122,214 @@ type FnSurfaceNew = unsafe extern "C" fn(
 ) -> ghostty::ghostty_surface_t;
 
 // ---------------------------------------------------------------------------
-// Win32 helpers for steps 9..=11.
+// ConPTY plumbing (steps 12..=16).
+// ---------------------------------------------------------------------------
+
+/// Handle we want sharing between threads. `HANDLE` is `isize`, which is `Send`
+/// already, but we wrap it to emphasise that crossing a thread boundary is an
+/// intentional promise that the other side won't double-close or race.
+#[derive(Copy, Clone)]
+struct SendHandle(HANDLE);
+unsafe impl Send for SendHandle {}
+
+struct ConPty {
+    hpc: HPCON,
+    /// We write into this; pwsh sees it as stdin.
+    input_write: HANDLE,
+    /// pwsh writes stdout into this; we read from it.
+    output_read: HANDLE,
+}
+
+/// Thread-safe slot for the ConPTY input-write handle. `wnd_proc` reads it on
+/// the message-loop thread to forward WM_CHAR bytes into pwsh's stdin. Stored
+/// as `*mut c_void` because `HANDLE` = `isize` doesn't fit naturally into an
+/// AtomicPtr without a cast, but the underlying bits are the raw HANDLE value.
+static CONPTY_INPUT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+unsafe fn create_conpty(cols: i16, rows: i16) -> Result<ConPty, u32> {
+    let mut input_read: HANDLE = INVALID_HANDLE_VALUE;
+    let mut input_write: HANDLE = INVALID_HANDLE_VALUE;
+    let mut output_read: HANDLE = INVALID_HANDLE_VALUE;
+    let mut output_write: HANDLE = INVALID_HANDLE_VALUE;
+
+    if CreatePipe(&mut input_read, &mut input_write, std::ptr::null(), 0) == 0 {
+        return Err(GetLastError());
+    }
+    if CreatePipe(&mut output_read, &mut output_write, std::ptr::null(), 0) == 0 {
+        let err = GetLastError();
+        CloseHandle(input_read);
+        CloseHandle(input_write);
+        return Err(err);
+    }
+
+    let size = COORD { X: cols, Y: rows };
+    let mut hpc: HPCON = 0;
+    let hr = CreatePseudoConsole(size, input_read, output_write, 0, &mut hpc);
+    // CreatePseudoConsole dupes the handles internally, so we close our copies
+    // of the ConPTY-facing ends immediately. We keep input_write (us → ConPTY)
+    // and output_read (ConPTY → us).
+    CloseHandle(input_read);
+    CloseHandle(output_write);
+    if hr != 0 {
+        CloseHandle(input_write);
+        CloseHandle(output_read);
+        return Err(hr as u32);
+    }
+
+    Ok(ConPty {
+        hpc,
+        input_write,
+        output_read,
+    })
+}
+
+/// Spawn pwsh.exe attached to the given ConPTY. Returns the PROCESS_INFORMATION
+/// plus the heap buffer holding the attribute list (kept alive until after
+/// DeleteProcThreadAttributeList below).
+unsafe fn spawn_pwsh(conpty: &ConPty) -> Result<(PROCESS_INFORMATION, Vec<u8>), u32> {
+    // 1. Query the required attribute-list size.
+    let mut size: usize = 0;
+    let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+    // That call deliberately fails with ERROR_INSUFFICIENT_BUFFER (122) and
+    // writes the required byte count into `size`; that's the documented usage.
+
+    // 2. Allocate the buffer. A Vec<u8> is naturally 8-byte aligned from the
+    //    allocator on Windows which matches the list's alignment requirement.
+    let mut attr_buf: Vec<u8> = vec![0u8; size];
+
+    // 3. Initialise.
+    if InitializeProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut _, 1, 0, &mut size) == 0 {
+        return Err(GetLastError());
+    }
+
+    // 4. Attach PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = the HPCON value.
+    //    Important Windows quirk: for this specific attribute, `lpValue`
+    //    receives the HPCON value *directly* (cast to pointer) rather than
+    //    a pointer-to-HPCON. Matches the official MS sample
+    //    (learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)
+    //    and portable-pty's implementation. Passing `&hpc` silently causes
+    //    the child to die with STATUS_DLL_INIT_FAILED (0xC0000142), because
+    //    the attribute list then stores a stack-address which refers to a
+    //    garbage HPCON by the time the kernel dereferences it.
+    if UpdateProcThreadAttribute(
+        attr_buf.as_mut_ptr() as *mut _,
+        0,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+        conpty.hpc as *const c_void,
+        std::mem::size_of::<HPCON>(),
+        std::ptr::null_mut(),
+        std::ptr::null(),
+    ) == 0
+    {
+        let err = GetLastError();
+        DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut _);
+        return Err(err);
+    }
+
+    // 5. STARTUPINFOEXW. cb must be the size of the extended struct.
+    //    Per portable-pty, set STARTF_USESTDHANDLES with INVALID handles so
+    //    the child doesn't accidentally inherit our redirected stdio; the
+    //    ConPTY drives its own stdio through the attribute-list binding.
+    let mut si: STARTUPINFOEXW = std::mem::zeroed();
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    si.lpAttributeList = attr_buf.as_mut_ptr() as *mut _;
+
+    // 6. Command line. CreateProcessW's lpCommandLine must be mutable because
+    //    the kernel is allowed to scribble into it. Quote the exe because the
+    //    path contains spaces (Program Files).
+    //
+    //    Prefer pwsh if present; fall back to cmd.exe otherwise.
+    let use_pwsh = std::path::Path::new(PWSH_PATH).exists();
+    let cmdline = if use_pwsh {
+        format!("\"{}\" -NoLogo -NoProfile", PWSH_PATH)
+    } else {
+        // cmd.exe /Q disables command echo so each typed line isn't repeated
+        // before the output.
+        format!("\"{}\" /Q", FALLBACK_SHELL)
+    };
+    println!("[13] cmdline: {}", cmdline);
+    let mut cmdline_w: Vec<u16> = cmdline
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+    let ok = CreateProcessW(
+        std::ptr::null(),
+        cmdline_w.as_mut_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        // bInheritHandles: MSDN's CreatePseudoConsole sample uses FALSE here
+        // because the pseudoconsole dupes its handles internally; inheriting
+        // our copies would leak them. Verified behaviour against the official
+        // sample at learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session.
+        0,
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+        std::ptr::null(),
+        std::ptr::null(),
+        &si.StartupInfo as *const _,
+        &mut pi,
+    );
+
+    // The attribute list has been consumed by CreateProcessW. We *must* still
+    // Delete + free it; we hand `attr_buf` back up so the caller owns the
+    // lifetime of the bytes until after DeleteProcThreadAttributeList runs.
+    if ok == 0 {
+        let err = GetLastError();
+        DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut _);
+        return Err(err);
+    }
+
+    Ok((pi, attr_buf))
+}
+
+/// Scan a buffer for a literal marker substring. Handy for the echo test —
+/// pwsh wraps its output in a stream of ANSI escapes, so exact-match is out.
+fn contains_marker(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Single swap point for ConPTY output routing.
+///
+/// On this VM (GL 4.1 < 4.3 requirement), `ghostty_surface_new` returns null,
+/// so there's no surface to feed. This function prints to stdout so we can see
+/// ConPTY output arriving and prove the plumbing works end-to-end.
+///
+/// On real hardware (where `ghostty_surface_new` succeeds), the body becomes
+/// the call that pushes these bytes into the ghostty terminal state. Looking
+/// at `include/ghostty.h`, there is **no public C API whose purpose is to
+/// feed pty-side output into the terminal** — `ghostty_surface_text` exists
+/// but pushes *user-typed input* downstream (i.e. into the child process's
+/// stdin). Ghostty internally owns its own PTY (via `surface_config.command`)
+/// and pipes reader output straight into its renderer via the termio
+/// subsystem, which is private.
+///
+/// So the Task D integration likely picks one of:
+///   1. Let ghostty own the pwsh.exe spawn itself (set `surface_config.command
+///      = "pwsh.exe"`) and drop this harness's ConPTY entirely.
+///   2. Add a new C API like `ghostty_surface_write_pty(surface, bytes, len)`
+///      that pushes into the termio input mailbox from the outside.
+/// Option (1) is strictly the intended design; option (2) is only needed if
+/// the host wants to own the child process lifecycle.
+///
+/// Until one of those paths is chosen, this function is the single site to
+/// edit — everything upstream of it (reader thread, echo test, WM_CHAR →
+/// ConPTY) is unchanged.
+fn route_to_terminal_output(bytes: &[u8]) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(bytes);
+    let _ = std::io::stdout().flush();
+}
+
+// ---------------------------------------------------------------------------
+// Win32 helpers.
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn wnd_proc(
@@ -98,7 +338,36 @@ unsafe extern "system" fn wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wp, lp)
+    match msg {
+        WM_CHAR => {
+            // WM_CHAR's wparam is a UTF-16 code unit. Surrogate pairs arrive
+            // as two sequential WM_CHAR messages; handling them properly needs
+            // a small per-HWND latch. We stay ASCII-only for this task and
+            // leave surrogate handling as a TODO.
+            let ch = (wp as u32 as u16) as u16;
+            let utf16 = [ch];
+            if let Ok(s) = String::from_utf16(&utf16) {
+                let bytes = s.as_bytes();
+                let handle = CONPTY_INPUT.load(Ordering::Relaxed);
+                if !handle.is_null() && !bytes.is_empty() {
+                    let mut written: u32 = 0;
+                    WriteFile(
+                        handle as HANDLE,
+                        bytes.as_ptr() as *const _,
+                        bytes.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            0
+        }
+        WM_CLOSE | WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
 }
 
 fn utf16_z(s: &str) -> Vec<u16> {
@@ -131,6 +400,11 @@ fn main() {
 
 fn probe() {
     println!("=== ghostty-internal.dll runtime probe (rust) ===");
+
+    // ghostty's internal logger is gated on GHOSTTY_LOG=stderr (see Task B
+    // report). Set it before the first DLL call so info/warn/error lines
+    // from ghostty_surface_new etc. actually surface in probe output.
+    std::env::set_var("GHOSTTY_LOG", "stderr");
 
     // --- Step 1: LoadLibraryW ----------------------------------------------
     let lib = unsafe { Library::new(DLL_PATH) }
@@ -322,13 +596,219 @@ fn probe() {
     // null (expected on this VM), there's nothing to free anyway.
     let _ = surf;
 
-    // Cleanup the window we made. The surface (if any) is leaked; ghostty's
-    // runtime threads may still reference the HWND briefly during teardown,
-    // but since we're about to process-exit anyway that's a non-issue.
+    // --- Step 12: CreatePseudoConsole -------------------------------------
+    // 80x24 is the classic default. ghostty's surface, when it exists on real
+    // hardware, would ResizePseudoConsole on WM_SIZE.
+    let conpty = match unsafe { create_conpty(80, 24) } {
+        Ok(c) => {
+            println!("[12] OK : CreatePseudoConsole -> hpc={:#x}", c.hpc as usize);
+            c
+        }
+        Err(e) => {
+            eprintln!("[12] FAIL: create_conpty, err={}", e);
+            unsafe {
+                DestroyWindow(hwnd);
+                UnregisterClassW(class_name.as_ptr(), hinstance);
+            }
+            return;
+        }
+    };
+
+    // Publish input-write handle so wnd_proc can forward WM_CHAR into pwsh.
+    CONPTY_INPUT.store(conpty.input_write as *mut c_void, Ordering::Relaxed);
+
+    // --- Step 13: spawn pwsh.exe attached to the ConPTY -------------------
+    let (pi, _attr_buf) = match unsafe { spawn_pwsh(&conpty) } {
+        Ok(v) => {
+            println!("[13] OK : pwsh.exe spawned, pid={}", v.0.dwProcessId);
+            v
+        }
+        Err(e) => {
+            eprintln!("[13] FAIL: CreateProcessW, err={}", e);
+            unsafe {
+                CloseHandle(conpty.input_write);
+                CloseHandle(conpty.output_read);
+                ClosePseudoConsole(conpty.hpc);
+                DestroyWindow(hwnd);
+                UnregisterClassW(class_name.as_ptr(), hinstance);
+            }
+            return;
+        }
+    };
+
+    // --- Step 14: programmatic echo test ----------------------------------
+    // Spawn a reader thread that drains output_read into an mpsc channel.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader_handle = SendHandle(conpty.output_read);
+    let _reader = std::thread::Builder::new()
+        .name("conpty-reader".into())
+        .spawn(move || {
+            // Force the whole SendHandle into the closure; disjoint-capture
+            // would otherwise pull out just the raw HANDLE field (which is
+            // `*mut c_void` and hence not Send).
+            let handle_wrapper = reader_handle;
+            let h = handle_wrapper.0;
+            let mut buf = [0u8; 4096];
+            loop {
+                let mut got: u32 = 0;
+                let ok = unsafe {
+                    ReadFile(
+                        h,
+                        buf.as_mut_ptr() as *mut _,
+                        buf.len() as u32,
+                        &mut got,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || got == 0 {
+                    break;
+                }
+                if tx.send(buf[..got as usize].to_vec()).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawn conpty-reader thread");
+
+    // Give the shell a moment to print its banner/prompt (pwsh emits a small
+    // init sequence of terminal-mode queries even with -NoLogo -NoProfile).
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // Send "echo hello-from-pwsh\r\n" down the pipe.
+    let cmd: &[u8] = b"echo hello-from-pwsh\r\n";
+    let mut written: u32 = 0;
+    let write_ok = unsafe {
+        WriteFile(
+            conpty.input_write,
+            cmd.as_ptr() as *const _,
+            cmd.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if write_ok == 0 {
+        let err = unsafe { GetLastError() };
+        eprintln!(
+            "[14] WriteFile to ConPTY stdin failed: err={} written={}",
+            err, written
+        );
+    } else {
+        println!(
+            "[14] wrote {} bytes to ConPTY stdin ({} requested)",
+            written,
+            cmd.len()
+        );
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut collected: Vec<u8> = Vec::new();
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(chunk) => collected.extend_from_slice(&chunk),
+            Err(_) => {}
+        }
+        if contains_marker(&collected, b"hello-from-pwsh") {
+            break;
+        }
+    }
+
+    let got_echo = contains_marker(&collected, b"hello-from-pwsh");
+    println!(
+        "[14] ConPTY echo test: {} ({} bytes received)",
+        if got_echo { "PASS" } else { "FAIL" },
+        collected.len()
+    );
+    if !collected.is_empty() {
+        let preview_end = collected.len().min(500);
+        let preview = String::from_utf8_lossy(&collected[..preview_end]);
+        // escape_debug renders ANSI escape bytes as \x1b etc. so the line is
+        // still legible in the harness log.
+        println!("[14] preview: {}", preview.escape_debug());
+    }
+
+    // --- Step 15: bounded interactive pump --------------------------------
+    // Pump Win32 messages and drain any more ConPTY output through the single
+    // swap-point stub for ~2 seconds. On hardware with a real surface, this
+    // is where WM_CHAR → pwsh → pwsh_stdout → route_to_terminal_output →
+    // ghostty_surface_* would complete the loop. Subagents can't type into
+    // the window, so byte counts during this phase are usually 0; that just
+    // means the loop is wired but idle — which is the point.
+    let pump_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut pump_bytes: usize = 0;
+    while std::time::Instant::now() < pump_deadline {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if msg.message == WM_QUIT {
+                    break;
+                }
+            }
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            pump_bytes += chunk.len();
+            route_to_terminal_output(&chunk);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    println!(
+        "[15] pump loop ran 2 seconds, bytes received during pump: {}",
+        pump_bytes
+    );
+
+    // --- Step 16: clean shutdown ------------------------------------------
+    // Order matters: we need the reader thread to unblock from its pending
+    // ReadFile before we free the pipe handle it's using. `ClosePseudoConsole`
+    // is documented to break the output pipe and let any outstanding read
+    // return ERROR_BROKEN_PIPE, which is what we rely on.
     unsafe {
+        // Clear the global first so WM_CHAR doesn't race with a closed handle.
+        CONPTY_INPUT.store(std::ptr::null_mut(), Ordering::Relaxed);
+
+        // Politely ask the shell to exit.
+        let bye: &[u8] = b"exit\r\n";
+        let mut written: u32 = 0;
+        WriteFile(
+            conpty.input_write,
+            bye.as_ptr() as *const _,
+            bye.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+
+        // Wait up to 500ms for the shell to exit. If it doesn't, terminate.
+        let wait_result = WaitForSingleObject(pi.hProcess, 500);
+        // WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 258.
+        if wait_result != 0 {
+            let _ = TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 500);
+        }
+        let mut exit_code: u32 = 0;
+        GetExitCodeProcess(pi.hProcess, &mut exit_code);
+        println!("[16a] shell exited with code={}", exit_code);
+
+        // Close our writer handle — pwsh no longer reads from it.
+        CloseHandle(conpty.input_write);
+        println!("[16b] input_write closed");
+
+        // Closing the PCON breaks the output pipe and unblocks the reader.
+        ClosePseudoConsole(conpty.hpc);
+        println!("[16c] ClosePseudoConsole returned");
+
+        // Now the reader's ReadFile has returned. Close the read handle.
+        // NOTE: we deliberately do NOT join the reader thread; on process
+        // exit the OS reaps it. Joining would require `JoinHandle` handoff.
+        CloseHandle(conpty.output_read);
+        println!("[16d] output_read closed");
+
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+
         DestroyWindow(hwnd);
         UnregisterClassW(class_name.as_ptr(), hinstance);
     }
+    println!("[16] OK : clean shutdown complete");
 
     println!("=== probe complete ===");
 
