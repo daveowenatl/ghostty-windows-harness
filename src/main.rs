@@ -16,285 +16,37 @@
 //! where `ghostty_surface_new` succeeds, the stub's body becomes the call that
 //! feeds bytes into the terminal surface.
 
+mod conpty;
+mod ffi;
 mod ghostty;
+mod window;
 
 use libloading::{Library, Symbol};
-use std::os::raw::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::os::raw::c_void;
+use std::sync::atomic::Ordering;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-    WPARAM,
+    CloseHandle, GetLastError, HINSTANCE, HWND,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows_sys::Win32::System::Console::{
-    ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON,
-};
+use windows_sys::Win32::System::Console::ClosePseudoConsole;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
+    GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage, UnregisterClassW,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, MSG, PM_REMOVE, SW_SHOWNA, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassExW, ShowWindow,
+    TranslateMessage, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, MSG, PM_REMOVE,
+    SW_SHOWNA, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+
+use crate::conpty::{
+    contains_marker, create_conpty, spawn_pwsh, SendHandle, CONPTY_INPUT,
+};
+use crate::window::{pump_messages_nonblocking, utf16_z, wnd_proc};
 
 const DLL_PATH: &str =
     r"C:\Users\DAVEOWEN\ghostty-local\zig-out\lib\ghostty-internal.dll";
-
-// Full path to the pwsh.exe we spawn. On this VM pwsh is shipped via the
-// Microsoft Store; the Start-menu shim `C:\...\WindowsApps\pwsh.exe` is a
-// reparse point the Store's loader resolves — CreateProcessW does NOT resolve
-// it, so we point directly at the real exe inside the package instead. If
-// this is missing (different pwsh version), fall back to cmd.exe via COMSPEC.
-const PWSH_PATH: &str =
-    r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.0.0_arm64__8wekyb3d8bbwe\pwsh.exe";
-const FALLBACK_SHELL: &str = r"C:\Windows\System32\cmd.exe";
-
-// ---------------------------------------------------------------------------
-// Stub runtime callbacks. ghostty_app_new stashes these pointers inside the
-// app and likely fires wakeup_cb immediately to kick the event loop thread,
-// so we cannot leave them as None.
-// ---------------------------------------------------------------------------
-
-unsafe extern "C" fn cb_wakeup(_ud: *mut c_void) {}
-
-unsafe extern "C" fn cb_action(
-    _app: ghostty::ghostty_app_t,
-    _target: ghostty::ghostty_target_s,
-    _action: ghostty::ghostty_action_s,
-) -> bool {
-    true
-}
-
-unsafe extern "C" fn cb_read_clipboard(
-    _ud: *mut c_void,
-    _clipboard: ghostty::ghostty_clipboard_e,
-    _state: *mut c_void,
-) -> bool {
-    false
-}
-
-unsafe extern "C" fn cb_confirm_read_clipboard(
-    _ud: *mut c_void,
-    _prompt: *const c_char,
-    _state: *mut c_void,
-    _request: ghostty::ghostty_clipboard_request_e,
-) {
-}
-
-unsafe extern "C" fn cb_write_clipboard(
-    _ud: *mut c_void,
-    _clipboard: ghostty::ghostty_clipboard_e,
-    _content: *const ghostty::ghostty_clipboard_content_s,
-    _len: usize,
-    _confirm: bool,
-) {
-}
-
-unsafe extern "C" fn cb_close_surface(_ud: *mut c_void, _processing: bool) {}
-
-// ---------------------------------------------------------------------------
-// Function pointer type aliases (shape-matching the bindgen-generated
-// extern "C" signatures, but callable via libloading::Symbol).
-// ---------------------------------------------------------------------------
-
-type FnInfo = unsafe extern "C" fn() -> ghostty::ghostty_info_s;
-type FnInit = unsafe extern "C" fn(usize, *mut *mut c_char) -> c_int;
-type FnConfigNew = unsafe extern "C" fn() -> ghostty::ghostty_config_t;
-type FnConfigLoadDefaultFiles = unsafe extern "C" fn(ghostty::ghostty_config_t);
-type FnConfigFinalize = unsafe extern "C" fn(ghostty::ghostty_config_t);
-type FnAppNew = unsafe extern "C" fn(
-    *const ghostty::ghostty_runtime_config_s,
-    ghostty::ghostty_config_t,
-) -> ghostty::ghostty_app_t;
-type FnSurfaceConfigNew = unsafe extern "C" fn() -> ghostty::ghostty_surface_config_s;
-type FnSurfaceNew = unsafe extern "C" fn(
-    ghostty::ghostty_app_t,
-    *const ghostty::ghostty_surface_config_s,
-) -> ghostty::ghostty_surface_t;
-
-// ---------------------------------------------------------------------------
-// ConPTY plumbing (steps 12..=16).
-// ---------------------------------------------------------------------------
-
-/// Handle we want sharing between threads. `HANDLE` is `isize`, which is `Send`
-/// already, but we wrap it to emphasise that crossing a thread boundary is an
-/// intentional promise that the other side won't double-close or race.
-#[derive(Copy, Clone)]
-struct SendHandle(HANDLE);
-unsafe impl Send for SendHandle {}
-
-struct ConPty {
-    hpc: HPCON,
-    /// We write into this; pwsh sees it as stdin.
-    input_write: HANDLE,
-    /// pwsh writes stdout into this; we read from it.
-    output_read: HANDLE,
-}
-
-/// Thread-safe slot for the ConPTY input-write handle. `wnd_proc` reads it on
-/// the message-loop thread to forward WM_CHAR bytes into pwsh's stdin. Stored
-/// as `*mut c_void` because `HANDLE` = `isize` doesn't fit naturally into an
-/// AtomicPtr without a cast, but the underlying bits are the raw HANDLE value.
-static CONPTY_INPUT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-
-unsafe fn create_conpty(cols: i16, rows: i16) -> Result<ConPty, u32> {
-    let mut input_read: HANDLE = INVALID_HANDLE_VALUE;
-    let mut input_write: HANDLE = INVALID_HANDLE_VALUE;
-    let mut output_read: HANDLE = INVALID_HANDLE_VALUE;
-    let mut output_write: HANDLE = INVALID_HANDLE_VALUE;
-
-    if CreatePipe(&mut input_read, &mut input_write, std::ptr::null(), 0) == 0 {
-        return Err(GetLastError());
-    }
-    if CreatePipe(&mut output_read, &mut output_write, std::ptr::null(), 0) == 0 {
-        let err = GetLastError();
-        CloseHandle(input_read);
-        CloseHandle(input_write);
-        return Err(err);
-    }
-
-    let size = COORD { X: cols, Y: rows };
-    let mut hpc: HPCON = 0;
-    let hr = CreatePseudoConsole(size, input_read, output_write, 0, &mut hpc);
-    // CreatePseudoConsole dupes the handles internally, so we close our copies
-    // of the ConPTY-facing ends immediately. We keep input_write (us → ConPTY)
-    // and output_read (ConPTY → us).
-    CloseHandle(input_read);
-    CloseHandle(output_write);
-    if hr != 0 {
-        CloseHandle(input_write);
-        CloseHandle(output_read);
-        return Err(hr as u32);
-    }
-
-    Ok(ConPty {
-        hpc,
-        input_write,
-        output_read,
-    })
-}
-
-/// Spawn pwsh.exe attached to the given ConPTY. Returns the PROCESS_INFORMATION
-/// plus the heap buffer holding the attribute list (kept alive until after
-/// DeleteProcThreadAttributeList below).
-unsafe fn spawn_pwsh(conpty: &ConPty) -> Result<(PROCESS_INFORMATION, Vec<u8>), u32> {
-    // 1. Query the required attribute-list size.
-    let mut size: usize = 0;
-    let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
-    // That call deliberately fails with ERROR_INSUFFICIENT_BUFFER (122) and
-    // writes the required byte count into `size`; that's the documented usage.
-
-    // 2. Allocate the buffer. A Vec<u8> is naturally 8-byte aligned from the
-    //    allocator on Windows which matches the list's alignment requirement.
-    let mut attr_buf: Vec<u8> = vec![0u8; size];
-
-    // 3. Initialise.
-    if InitializeProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut _, 1, 0, &mut size) == 0 {
-        return Err(GetLastError());
-    }
-
-    // 4. Attach PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = the HPCON value.
-    //    Important Windows quirk: for this specific attribute, `lpValue`
-    //    receives the HPCON value *directly* (cast to pointer) rather than
-    //    a pointer-to-HPCON. Matches the official MS sample
-    //    (learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)
-    //    and portable-pty's implementation. Passing `&hpc` silently causes
-    //    the child to die with STATUS_DLL_INIT_FAILED (0xC0000142), because
-    //    the attribute list then stores a stack-address which refers to a
-    //    garbage HPCON by the time the kernel dereferences it.
-    if UpdateProcThreadAttribute(
-        attr_buf.as_mut_ptr() as *mut _,
-        0,
-        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-        conpty.hpc as *const c_void,
-        std::mem::size_of::<HPCON>(),
-        std::ptr::null_mut(),
-        std::ptr::null(),
-    ) == 0
-    {
-        let err = GetLastError();
-        DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut _);
-        return Err(err);
-    }
-
-    // 5. STARTUPINFOEXW. cb must be the size of the extended struct.
-    //    Per portable-pty, set STARTF_USESTDHANDLES with INVALID handles so
-    //    the child doesn't accidentally inherit our redirected stdio; the
-    //    ConPTY drives its own stdio through the attribute-list binding.
-    let mut si: STARTUPINFOEXW = std::mem::zeroed();
-    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-    si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-    si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-    si.lpAttributeList = attr_buf.as_mut_ptr() as *mut _;
-
-    // 6. Command line. CreateProcessW's lpCommandLine must be mutable because
-    //    the kernel is allowed to scribble into it. Quote the exe because the
-    //    path contains spaces (Program Files).
-    //
-    //    Prefer pwsh if present; fall back to cmd.exe otherwise.
-    let use_pwsh = std::path::Path::new(PWSH_PATH).exists();
-    let cmdline = if use_pwsh {
-        format!("\"{}\" -NoLogo -NoProfile", PWSH_PATH)
-    } else {
-        // cmd.exe /Q disables command echo so each typed line isn't repeated
-        // before the output.
-        format!("\"{}\" /Q", FALLBACK_SHELL)
-    };
-    println!("[13] cmdline: {}", cmdline);
-    let mut cmdline_w: Vec<u16> = cmdline
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-    let ok = CreateProcessW(
-        std::ptr::null(),
-        cmdline_w.as_mut_ptr(),
-        std::ptr::null(),
-        std::ptr::null(),
-        // bInheritHandles: MSDN's CreatePseudoConsole sample uses FALSE here
-        // because the pseudoconsole dupes its handles internally; inheriting
-        // our copies would leak them. Verified behaviour against the official
-        // sample at learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session.
-        0,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-        std::ptr::null(),
-        std::ptr::null(),
-        &si.StartupInfo as *const _,
-        &mut pi,
-    );
-
-    // The attribute list has been consumed by CreateProcessW. We *must* still
-    // Delete + free it; we hand `attr_buf` back up so the caller owns the
-    // lifetime of the bytes until after DeleteProcThreadAttributeList runs.
-    if ok == 0 {
-        let err = GetLastError();
-        DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut _);
-        return Err(err);
-    }
-
-    Ok((pi, attr_buf))
-}
-
-/// Scan a buffer for a literal marker substring. Handy for the echo test —
-/// pwsh wraps its output in a stream of ANSI escapes, so exact-match is out.
-fn contains_marker(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
 
 /// Single swap point for ConPTY output routing.
 ///
@@ -328,62 +80,6 @@ fn route_to_terminal_output(bytes: &[u8]) {
     let _ = std::io::stdout().flush();
 }
 
-// ---------------------------------------------------------------------------
-// Win32 helpers.
-// ---------------------------------------------------------------------------
-
-unsafe extern "system" fn wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_CHAR => {
-            // WM_CHAR's wparam is a UTF-16 code unit. Surrogate pairs arrive
-            // as two sequential WM_CHAR messages; handling them properly needs
-            // a small per-HWND latch. We stay ASCII-only for this task and
-            // leave surrogate handling as a TODO.
-            let ch = (wp as u32 as u16) as u16;
-            let utf16 = [ch];
-            if let Ok(s) = String::from_utf16(&utf16) {
-                let bytes = s.as_bytes();
-                let handle = CONPTY_INPUT.load(Ordering::Relaxed);
-                if !handle.is_null() && !bytes.is_empty() {
-                    let mut written: u32 = 0;
-                    WriteFile(
-                        handle as HANDLE,
-                        bytes.as_ptr() as *const _,
-                        bytes.len() as u32,
-                        &mut written,
-                        std::ptr::null_mut(),
-                    );
-                }
-            }
-            0
-        }
-        WM_CLOSE | WM_DESTROY => {
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-
-fn utf16_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-unsafe fn pump_messages_nonblocking(iterations: u32) {
-    for _ in 0..iterations {
-        let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-}
-
 fn main() {
     // The Rust main-thread stack on Windows defaults to 1 MB (MSVC link
     // reserve). `ghostty_init` immediately allocates > 1 MB of thread-local
@@ -413,7 +109,7 @@ fn probe() {
 
     // --- Step 2: ghostty_info ---------------------------------------------
     unsafe {
-        let f: Symbol<FnInfo> = lib
+        let f: Symbol<ffi::FnInfo> = lib
             .get(b"ghostty_info\0")
             .expect("[2] FAIL: GetProcAddress(ghostty_info) null");
         let info = f();
@@ -428,7 +124,7 @@ fn probe() {
 
     // --- Step 3: ghostty_init ---------------------------------------------
     unsafe {
-        let f: Symbol<FnInit> = lib
+        let f: Symbol<ffi::FnInit> = lib
             .get(b"ghostty_init\0")
             .expect("[3] FAIL: GetProcAddress(ghostty_init) null");
         let rc = f(0, std::ptr::null_mut());
@@ -437,7 +133,7 @@ fn probe() {
 
     // --- Step 4: ghostty_config_new ---------------------------------------
     let cfg: ghostty::ghostty_config_t = unsafe {
-        let f: Symbol<FnConfigNew> = lib
+        let f: Symbol<ffi::FnConfigNew> = lib
             .get(b"ghostty_config_new\0")
             .expect("[4] FAIL: GetProcAddress(ghostty_config_new) null");
         let cfg = f();
@@ -451,7 +147,7 @@ fn probe() {
 
     // --- Step 5: ghostty_config_load_default_files -------------------------
     unsafe {
-        let f: Symbol<FnConfigLoadDefaultFiles> = lib
+        let f: Symbol<ffi::FnConfigLoadDefaultFiles> = lib
             .get(b"ghostty_config_load_default_files\0")
             .expect("[5] FAIL: GetProcAddress(ghostty_config_load_default_files) null");
         f(cfg);
@@ -460,7 +156,7 @@ fn probe() {
 
     // --- Step 6: ghostty_config_finalize ----------------------------------
     unsafe {
-        let f: Symbol<FnConfigFinalize> = lib
+        let f: Symbol<ffi::FnConfigFinalize> = lib
             .get(b"ghostty_config_finalize\0")
             .expect("[6] FAIL: GetProcAddress(ghostty_config_finalize) null");
         f(cfg);
@@ -474,15 +170,15 @@ fn probe() {
     let runtime = ghostty::ghostty_runtime_config_s {
         userdata: std::ptr::null_mut(),
         supports_selection_clipboard: false,
-        wakeup_cb: Some(cb_wakeup),
-        action_cb: Some(cb_action),
-        read_clipboard_cb: Some(cb_read_clipboard),
-        confirm_read_clipboard_cb: Some(cb_confirm_read_clipboard),
-        write_clipboard_cb: Some(cb_write_clipboard),
-        close_surface_cb: Some(cb_close_surface),
+        wakeup_cb: Some(ffi::cb_wakeup),
+        action_cb: Some(ffi::cb_action),
+        read_clipboard_cb: Some(ffi::cb_read_clipboard),
+        confirm_read_clipboard_cb: Some(ffi::cb_confirm_read_clipboard),
+        write_clipboard_cb: Some(ffi::cb_write_clipboard),
+        close_surface_cb: Some(ffi::cb_close_surface),
     };
     let app: ghostty::ghostty_app_t = unsafe {
-        let f: Symbol<FnAppNew> = lib
+        let f: Symbol<ffi::FnAppNew> = lib
             .get(b"ghostty_app_new\0")
             .expect("[7] FAIL: GetProcAddress(ghostty_app_new) null");
         let app = f(&runtime, cfg);
@@ -498,7 +194,7 @@ fn probe() {
 
     // --- Step 8: ghostty_surface_config_new -------------------------------
     let mut scfg: ghostty::ghostty_surface_config_s = unsafe {
-        let f: Symbol<FnSurfaceConfigNew> = lib
+        let f: Symbol<ffi::FnSurfaceConfigNew> = lib
             .get(b"ghostty_surface_config_new\0")
             .expect("[8] FAIL: GetProcAddress(ghostty_surface_config_new) null");
         let scfg = f();
@@ -580,7 +276,7 @@ fn probe() {
     scfg.font_size = 14.0;
 
     let surf: ghostty::ghostty_surface_t = unsafe {
-        let f: Symbol<FnSurfaceNew> = lib
+        let f: Symbol<ffi::FnSurfaceNew> = lib
             .get(b"ghostty_surface_new\0")
             .expect("[11] FAIL: GetProcAddress(ghostty_surface_new) null");
         println!(
