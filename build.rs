@@ -3,13 +3,20 @@
 use std::path::PathBuf;
 
 fn main() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // Point at the sibling ghostty fork.
-    let header = manifest
-        .join("..")
-        .join("ghostty")
-        .join("include")
-        .join("ghostty.h");
+    // Locate the ghostty fork. GHOSTTY_ROOT wins; else try a sibling `ghostty`
+    // directory; else fall back to the VM's conventional local clone.
+    let root = if let Some(v) = std::env::var_os("GHOSTTY_ROOT") {
+        PathBuf::from(v)
+    } else {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sibling = manifest.join("..").join("ghostty");
+        if sibling.join("include").join("ghostty.h").exists() {
+            sibling
+        } else {
+            PathBuf::from(r"C:\Users\DAVEOWEN\ghostty-local")
+        }
+    };
+    let header = root.join("include").join("ghostty.h");
     println!("cargo:rerun-if-changed={}", header.display());
     println!("cargo:rerun-if-changed=build.rs");
 
