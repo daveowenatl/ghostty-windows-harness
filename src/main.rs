@@ -2,14 +2,25 @@
 //! first 8 entry points. Mirrors `ghostty-probe/probe.zig` steps 1..=8 so the
 //! output can be diff'd against the Zig reference.
 //!
-//! This proves the FFI contract that bindgen generates against `ghostty.h`
-//! matches what the DLL actually exports — a prerequisite for Task B (wiring
-//! a real HWND into `ghostty_surface_new`).
+//! Task B extension (steps 9..=11): create a real Win32 window and hand the
+//! HWND/HINSTANCE to `ghostty_surface_new` to prove the FFI stack plumbs
+//! through to wgl context creation. On this VM the Parallels GL cap (4.1)
+//! means `wglCreateContextAttribsARB(4, 3, CORE)` returns null and
+//! `ghostty_surface_new` fails with `error.CreateContextAttribsFailed`;
+//! that's the expected/confirmed ceiling.
 
 mod ghostty;
 
 use libloading::{Library, Symbol};
 use std::os::raw::{c_char, c_int, c_void};
+
+use windows_sys::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+    RegisterClassExW, ShowWindow, TranslateMessage, UnregisterClassW, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, MSG, PM_REMOVE, SW_SHOWNA, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
 
 const DLL_PATH: &str =
     r"C:\Users\DAVEOWEN\ghostty-local\zig-out\lib\ghostty-internal.dll";
@@ -72,6 +83,37 @@ type FnAppNew = unsafe extern "C" fn(
     ghostty::ghostty_config_t,
 ) -> ghostty::ghostty_app_t;
 type FnSurfaceConfigNew = unsafe extern "C" fn() -> ghostty::ghostty_surface_config_s;
+type FnSurfaceNew = unsafe extern "C" fn(
+    ghostty::ghostty_app_t,
+    *const ghostty::ghostty_surface_config_s,
+) -> ghostty::ghostty_surface_t;
+
+// ---------------------------------------------------------------------------
+// Win32 helpers for steps 9..=11.
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn utf16_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn pump_messages_nonblocking(iterations: u32) {
+    for _ in 0..iterations {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
 
 fn main() {
     // The Rust main-thread stack on Windows defaults to 1 MB (MSVC link
@@ -181,7 +223,7 @@ fn probe() {
     let _ = app;
 
     // --- Step 8: ghostty_surface_config_new -------------------------------
-    unsafe {
+    let mut scfg: ghostty::ghostty_surface_config_s = unsafe {
         let f: Symbol<FnSurfaceConfigNew> = lib
             .get(b"ghostty_surface_config_new\0")
             .expect("[8] FAIL: GetProcAddress(ghostty_surface_config_new) null");
@@ -190,6 +232,102 @@ fn probe() {
             "[8] OK : ghostty_surface_config_new -> platform_tag={} scale={} font_size={}",
             scfg.platform_tag, scfg.scale_factor, scfg.font_size
         );
+        scfg
+    };
+
+    // --- Step 9: Register Win32 window class ------------------------------
+    // We create a real top-level window so ghostty's embedded-window runtime
+    // can GetDC() it and bind a WGL context. The window lives for the rest of
+    // the probe; we destroy/unregister at the very end.
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(std::ptr::null()) as HINSTANCE };
+    let class_name = utf16_z("ghostty_harness_window");
+    let window_title = utf16_z("ghostty-windows-harness");
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        let err = unsafe { GetLastError() };
+        eprintln!("[9] FAIL: RegisterClassExW, GetLastError={}", err);
+        return;
+    }
+    println!("[9] OK : RegisterClassExW -> atom={}", atom);
+
+    // --- Step 10: CreateWindowExW -----------------------------------------
+    let hwnd: HWND = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            window_title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            800,
+            600,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        let err = unsafe { GetLastError() };
+        eprintln!("[10] FAIL: CreateWindowExW, GetLastError={}", err);
+        unsafe {
+            UnregisterClassW(class_name.as_ptr(), hinstance);
+        }
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_SHOWNA);
+    }
+    println!("[10] OK : CreateWindowExW -> hwnd={:p}", hwnd);
+
+    // Let the window actually paint / be shown before we hand it to ghostty.
+    unsafe { pump_messages_nonblocking(1) };
+
+    // --- Step 11: ghostty_surface_new with real HWND ----------------------
+    scfg.platform_tag = ghostty::ghostty_platform_e_GHOSTTY_PLATFORM_WINDOWS;
+    scfg.platform.windows.hwnd = hwnd as *mut c_void;
+    scfg.platform.windows.hinstance = hinstance as *mut c_void;
+    scfg.scale_factor = 1.0;
+    scfg.font_size = 14.0;
+
+    let surf: ghostty::ghostty_surface_t = unsafe {
+        let f: Symbol<FnSurfaceNew> = lib
+            .get(b"ghostty_surface_new\0")
+            .expect("[11] FAIL: GetProcAddress(ghostty_surface_new) null");
+        println!(
+            "[11] calling ghostty_surface_new with platform_tag=WINDOWS hwnd={:p} hinstance={:p}...",
+            hwnd, hinstance as *const c_void,
+        );
+        let surf = f(app, &scfg);
+        println!("[11] ghostty_surface_new -> {:?}", surf);
+        surf
+    };
+    // Intentionally do NOT call ghostty_surface_free — matches probe
+    // convention of leaving runtime state alive on exit. If the surface is
+    // null (expected on this VM), there's nothing to free anyway.
+    let _ = surf;
+
+    // Cleanup the window we made. The surface (if any) is leaked; ghostty's
+    // runtime threads may still reference the HWND briefly during teardown,
+    // but since we're about to process-exit anyway that's a non-issue.
+    unsafe {
+        DestroyWindow(hwnd);
+        UnregisterClassW(class_name.as_ptr(), hinstance);
     }
 
     println!("=== probe complete ===");
